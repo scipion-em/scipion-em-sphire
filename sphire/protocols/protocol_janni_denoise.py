@@ -29,6 +29,9 @@ from os.path import basename, exists
 import logging
 logger = logging.getLogger(__name__)
 
+import mrcfile
+import numpy as np
+
 
 from pyworkflow.protocol import params, ValidationException
 from pyworkflow.utils import moveTree, createLink, Message
@@ -161,11 +164,12 @@ class SphireProtJanniDenoising(ProtMicrographs):
 
     def denoisingStep(self):
         input_mics = self.inputMicrographs.get()
-        # Create links to the movies desired to denoise in tmp folder
-        # janni only accepts directories
+        # Stage the micrographs to denoise in the tmp folder (janni only
+        # accepts directories): link them, except float16 ones, which are
+        # converted to float32 copies
         for mic in input_mics:
             micName = mic.getFileName()
-            createLink(micName, self._getTmpPath(basename(micName)))
+            self._stageMicrograph(micName, self._getTmpPath(basename(micName)))
 
         args = [
             f"denoise -g {self.gpuList.get()}",
@@ -178,6 +182,25 @@ class SphireProtJanniDenoising(ProtMicrographs):
 
         # Move the output to the extra folder
         moveTree(self._getTmpPath("tmp"), self._getExtraPath())
+
+    @staticmethod
+    def _stageMicrograph(micName, dest):
+        """ Link the micrograph into dest, or write a float32 copy if it is
+        a float16 MRC (mode 12). janni normalizes with np.std() in the
+        image's own dtype, which overflows in float16 (max 65504) and makes
+        the whole denoised output inf/NaN. """
+        if micName.endswith(('.mrc', '.mrcs')):
+            with mrcfile.open(micName, permissive=True, header_only=True) as mrc:
+                isFloat16 = int(mrc.header.mode) == 12
+            if isFloat16:
+                with mrcfile.open(micName, permissive=True) as mrc:
+                    data = mrc.data.astype(np.float32)
+                    voxelSize = mrc.voxel_size
+                with mrcfile.new(dest, overwrite=True) as out:
+                    out.set_data(data)
+                    out.voxel_size = voxelSize
+                return
+        createLink(micName, dest)
 
     def createOutputStep(self):
         in_mics = self.inputMicrographs.get()
